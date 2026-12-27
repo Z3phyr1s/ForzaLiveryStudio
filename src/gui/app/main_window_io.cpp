@@ -6,6 +6,7 @@
 #include "car_registry.h"
 #include "export_asset_dialog.h"
 #include "fls_core.h"
+#include "geometrize_import.h"
 #include "gui_constants.h"
 #include "header_metadata_widget.h"
 #include "image_io.h"
@@ -13,6 +14,7 @@
 #include "import_asset_dialog.h"
 #include "layer.h"
 #include "livery_codec.h"
+#include "matrix_math.h"
 #include "project_codec.h"
 #include "raster_decals.h"
 #include "shape_geometry_store.h"
@@ -22,12 +24,15 @@
 #include <QtGui>
 
 #include <QApplication>
+#include <QCheckBox>
+#include <QComboBox>
 #include <QDialogButtonBox>
 #include <QFormLayout>
 #include <QInputDialog>
 #include <QLineEdit>
 #include <QLockFile>
 #include <QLocale>
+#include <QPainter>
 #include <QPushButton>
 #include <QRegularExpressionValidator>
 #include <QSaveFile>
@@ -1053,6 +1058,395 @@ void MainWindow::importGuideLayerDialog() {
     if (!importGuideLayer(path, &error)) {
         QMessageBox::critical(this, QStringLiteral("Guide layer import failed"), error);
     }
+}
+
+void MainWindow::importGeometrizeDialog() {
+    if (!ensureProjectForInsertion()) {
+        canvasStatusBar_->showMessage(QStringLiteral("Open or create a project first"), 3500);
+        return;
+    }
+
+    GeometrizeImportDialog::Request request;
+    QString targetParentId;
+    const QVector<fls::scene::GuideLayer *> guides = state_->selectedGuideLayers();
+    if (guides.size() == 1 && guides.front() != nullptr && guides.front()->image) {
+        fls::scene::GuideLayer *guide = guides.front();
+        const QImage decoded = decodeGuideImage(*guide->image, guide->imageTopDown);
+        if (!decoded.isNull()) {
+            request.sourceImage = decoded;
+            request.initialImagePath = guide->sourcePath;
+            request.name = guide->name;
+            request.targetLocalToWorld = guide->worldMatrix();
+            request.targetLocalSize = QSizeF(decoded.width(), decoded.height());
+            request.usingGuidePlacement = true;
+            targetParentId = state_->parentGroupForEntry(guide->id);
+        }
+    }
+    if (!request.usingGuidePlacement) {
+        const QPointF center = canvas_ == nullptr ? QPointF() : canvas_->viewCenterWorld();
+        request.targetLocalToWorld = fls::affine(1.0, 0.0, center.x(), 0.0, 1.0, center.y());
+    }
+
+    if (state_->project_.isLivery) {
+        const QString sectionId = activeLiverySectionId();
+        const int sectionSlot = activeLiverySectionSlot();
+        if (!sectionId.isEmpty() && sectionSlot >= 0) {
+            const QVector<QString> leafIds = state_->leafLayerIdsForEntry(sectionId);
+            const int used = static_cast<int>(std::count_if(
+                leafIds.cbegin(), leafIds.cend(), [this](const QString &id) {
+                    return dynamic_cast<const fls::scene::Shape *>(state_->sceneNode(id)) != nullptr;
+                }));
+            request.hasSectionLimit = true;
+            request.sectionUsedShapes = used;
+            request.sectionMaxShapes = fls::liverySectionShapeLimit(sectionSlot);
+            if (targetParentId.isEmpty()) {
+                targetParentId = sectionId;
+            }
+        }
+    }
+
+    GeometrizeImportDialog dialog(request, this);
+    if (dialog.exec() != QDialog::Accepted) {
+        return;
+    }
+
+    const GeometrizeImportData data = dialog.resultData();
+    if (data.shapes.isEmpty()) {
+        return;
+    }
+    const bool useGuide = dialog.usingGuidePlacement();
+    QSizeF targetSize = dialog.targetLocalSize();
+    if (!useGuide || targetSize.width() <= 0.0 || targetSize.height() <= 0.0) {
+        targetSize = QSizeF(data.imageSize.width(), data.imageSize.height());
+    }
+    if (!useGuide) {
+        targetParentId.clear();
+    }
+
+    QSet<QString> insertedShapeIds;
+    std::unique_ptr<fls::scene::Group> group = buildGeometrizeGroup(
+        data,
+        QStringLiteral("Geometrize - %1").arg(dialog.resultName()),
+        dialog.targetLocalToWorld(),
+        targetSize,
+        dialog.includeBackground(),
+        &insertedShapeIds);
+    if (group->children.empty()) {
+        canvasStatusBar_->showMessage(QStringLiteral("No visible shapes to insert"), 3500);
+        return;
+    }
+
+    const QString groupId = group->id;
+    const int shapeCount = static_cast<int>(group->children.size());
+    fls::scene::Group *groupPtr = group.get();
+    state_->beginProjectEdit();
+    if (!targetParentId.isEmpty()) {
+        if (fls::scene::Group *parent = state_->groupForId(targetParentId); parent != nullptr) {
+            parent->append(std::move(group));
+        } else {
+            state_->insertLayerAboveSelection(std::move(group), selectedEntryIds());
+        }
+    } else {
+        state_->insertLayerAboveSelection(std::move(group), selectedEntryIds());
+    }
+    if (fls::scene::Layer *parentLayer = groupPtr->parent(); parentLayer != nullptr) {
+        const fls::Matrix3 parentInverse = fls::invertAffine(parentLayer->worldMatrix());
+        for (const auto &child : groupPtr->children) {
+            child->transform = fls::decomposeTransform2D(
+                fls::detail::multiply(parentInverse, child->transform.matrix()));
+        }
+    }
+    state_->selectedGuideLayerIds_.clear();
+    state_->selectedLayerIds_.clear();
+    state_->selectedEntryIds_ = {groupId};
+    state_->commitProjectEdit();
+    state_->noteProjectStructureChanged();
+    if (canvas_ != nullptr) {
+        canvas_->setFocus();
+    }
+    canvasStatusBar_->showMessage(
+        QStringLiteral("Inserted %1 Geometrize shapes").arg(shapeCount), 4000);
+}
+
+void MainWindow::importGeometrizeJsonDialog() {
+    if (!ensureProjectForInsertion()) {
+        canvasStatusBar_->showMessage(QStringLiteral("Open or create a project first"), 3500);
+        return;
+    }
+
+    const QString path = QFileDialog::getOpenFileName(
+        this,
+        QStringLiteral("Import Geometrize JSON"),
+        importDialogStartDirectory(this, QStringLiteral("guideLayer")),
+        QStringLiteral("Geometrize JSON (*.json);;All files (*.*)"));
+    if (path.isEmpty()) {
+        return;
+    }
+    rememberImportDirectory(path, QStringLiteral("guideLayer"));
+
+    GeometrizeImportData data;
+    QString error;
+    if (!parseGeometrizeJsonFile(path, &data, &error)) {
+        QMessageBox::critical(this, QStringLiteral("Geometrize JSON Import Failed"), error);
+        return;
+    }
+
+    fls::Matrix3 targetLocalToWorld;
+    QSizeF targetSize(data.imageSize.width(), data.imageSize.height());
+    QString targetParentId;
+    const QVector<fls::scene::GuideLayer *> guides = state_->selectedGuideLayers();
+    if (guides.size() == 1 && guides.front() != nullptr && guides.front()->image) {
+        fls::scene::GuideLayer *guide = guides.front();
+        targetLocalToWorld = guide->worldMatrix();
+        targetSize = QSizeF(guide->image->width > 0 ? guide->image->width : data.imageSize.width(),
+                            guide->image->height > 0 ? guide->image->height : data.imageSize.height());
+        targetParentId = state_->parentGroupForEntry(guide->id);
+    } else {
+        const QPointF center = canvas_ == nullptr ? QPointF() : canvas_->viewCenterWorld();
+        targetLocalToWorld = fls::affine(1.0, 0.0, center.x(), 0.0, 1.0, center.y());
+        if (state_->project_.isLivery) {
+            targetParentId = activeLiverySectionId();
+        }
+    }
+
+    QSet<QString> insertedShapeIds;
+    std::unique_ptr<fls::scene::Group> group = buildGeometrizeGroup(
+        data,
+        QStringLiteral("Geometrize - %1").arg(QFileInfo(path).completeBaseName()),
+        targetLocalToWorld,
+        targetSize,
+        true,
+        &insertedShapeIds);
+    if (group->children.empty()) {
+        canvasStatusBar_->showMessage(QStringLiteral("No visible shapes found in JSON"), 3500);
+        return;
+    }
+
+    const QString groupId = group->id;
+    const int shapeCount = static_cast<int>(group->children.size());
+    fls::scene::Group *groupPtr = group.get();
+    state_->beginProjectEdit();
+    if (!targetParentId.isEmpty()) {
+        if (fls::scene::Group *parent = state_->groupForId(targetParentId); parent != nullptr) {
+            parent->append(std::move(group));
+        } else {
+            state_->insertLayerAboveSelection(std::move(group), selectedEntryIds());
+        }
+    } else {
+        state_->insertLayerAboveSelection(std::move(group), selectedEntryIds());
+    }
+    if (fls::scene::Layer *parentLayer = groupPtr->parent(); parentLayer != nullptr) {
+        const fls::Matrix3 parentInverse = fls::invertAffine(parentLayer->worldMatrix());
+        for (const auto &child : groupPtr->children) {
+            child->transform = fls::decomposeTransform2D(
+                fls::detail::multiply(parentInverse, child->transform.matrix()));
+        }
+    }
+    state_->selectedGuideLayerIds_.clear();
+    state_->selectedLayerIds_.clear();
+    state_->selectedEntryIds_ = {groupId};
+    state_->commitProjectEdit();
+    state_->noteProjectStructureChanged();
+    if (canvas_ != nullptr) {
+        canvas_->setFocus();
+    }
+    canvasStatusBar_->showMessage(
+        QStringLiteral("Imported %1 shapes from %2").arg(shapeCount).arg(QFileInfo(path).fileName()),
+        4000);
+}
+
+void MainWindow::exportFlatTemplateDialog() {
+    if (state_ == nullptr || !state_->hasProject() || !state_->project_.isLivery) {
+        QMessageBox::information(this, QStringLiteral("Export Flat UV Template"),
+                                 QStringLiteral("Open or create a livery project first."));
+        return;
+    }
+
+    QDialog dialog(this);
+    dialog.setWindowTitle(QStringLiteral("Export Flat UV Template"));
+    auto *layout = new QFormLayout(&dialog);
+
+    auto *scopeCombo = new QComboBox(&dialog);
+    scopeCombo->addItem(QStringLiteral("Active section only"), QStringLiteral("active"));
+    scopeCombo->addItem(QStringLiteral("All 6 body panels (3x2 sheet)"), QStringLiteral("sheet"));
+    layout->addRow(QStringLiteral("Layout:"), scopeCombo);
+
+    auto *sizeCombo = new QComboBox(&dialog);
+    sizeCombo->addItem(QStringLiteral("1024 x 512 per panel"), 1024);
+    sizeCombo->addItem(QStringLiteral("2048 x 1024 per panel"), 2048);
+    sizeCombo->addItem(QStringLiteral("4096 x 2048 (single panel)"), 4096);
+    sizeCombo->setCurrentIndex(1);
+    layout->addRow(QStringLiteral("Resolution:"), sizeCombo);
+
+    auto *darkBgCheck = new QCheckBox(QStringLiteral("Dark background (unchecked = transparent PNG)"), &dialog);
+    darkBgCheck->setChecked(false);
+    layout->addRow(QString(), darkBgCheck);
+
+    auto *uvCheck = new QCheckBox(QStringLiteral("Draw UV silhouette"), &dialog);
+    uvCheck->setChecked(true);
+    layout->addRow(QString(), uvCheck);
+
+    auto *wireCheck = new QCheckBox(QStringLiteral("Draw wireframe"), &dialog);
+    wireCheck->setChecked(true);
+    layout->addRow(QString(), wireCheck);
+
+    auto *labelsCheck = new QCheckBox(QStringLiteral("Draw panel borders and labels"), &dialog);
+    labelsCheck->setChecked(true);
+    layout->addRow(QString(), labelsCheck);
+
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, &dialog);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    layout->addRow(buttons);
+
+    if (dialog.exec() != QDialog::Accepted) {
+        return;
+    }
+
+    const bool sheetMode = scopeCombo->currentData().toString() == QStringLiteral("sheet");
+    int panelW = sizeCombo->currentData().toInt();
+    if (sheetMode && panelW > 2048) {
+        panelW = 2048;
+    }
+    const int panelH = panelW / 2;
+
+    const int activeSlot = activeLiverySectionSlot();
+    const QString defaultFileName = sheetMode
+        ? QStringLiteral("%1_UV_sheet.png").arg(safeGroupName(state_->project_.name))
+        : QStringLiteral("%1_%2_UV.png")
+              .arg(safeGroupName(state_->project_.name))
+              .arg(activeSlot >= 0 && activeSlot < fls::kFH6SectionCount
+                       ? QLatin1String(fls::kFH6LiverySlots[activeSlot].name)
+                       : QLatin1String("Section"));
+
+    const QString savePath = QFileDialog::getSaveFileName(
+        this,
+        QStringLiteral("Export Flat UV Template"),
+        QDir(importDialogStartDirectory(this, QStringLiteral("guideLayer"))).filePath(defaultFileName),
+        QStringLiteral("PNG image (*.png)"));
+    if (savePath.isEmpty()) {
+        return;
+    }
+    rememberImportDirectory(savePath, QStringLiteral("guideLayer"));
+
+    constexpr int kPadding = 48;
+    constexpr int kLabelHeight = 40;
+    const int cols = sheetMode ? 3 : 1;
+    const int rows = sheetMode ? 2 : 1;
+    const int cellW = panelW;
+    const int cellH = panelH + (labelsCheck->isChecked() ? kLabelHeight : 0);
+    const int totalW = sheetMode ? cols * cellW + (cols + 1) * kPadding : panelW;
+    const int totalH = sheetMode ? rows * cellH + (rows + 1) * kPadding : panelH;
+
+    QImage out(totalW, totalH, QImage::Format_ARGB32_Premultiplied);
+    out.fill(darkBgCheck->isChecked() ? QColor(30, 30, 34, 255) : Qt::transparent);
+
+    QPainter painter(&out);
+    painter.setRenderHint(QPainter::Antialiasing, true);
+
+    static const std::array<QColor, fls::kLiverySideCount> kSideColors = {
+        QColor(230, 60, 60), QColor(60, 200, 60), QColor(70, 120, 240),
+        QColor(230, 220, 60), QColor(220, 80, 220), QColor(60, 210, 210),
+        QColor(255, 130, 60), QColor(120, 255, 140), QColor(120, 190, 255),
+        QColor(255, 235, 120), QColor(255, 140, 255),
+    };
+
+    const QVector<int> slotsToDraw = sheetMode
+        ? QVector<int>{2, 3, 4, 0, 1, 5}
+        : QVector<int>{activeSlot >= 0 ? activeSlot : 2};
+
+    for (int idx = 0; idx < slotsToDraw.size(); ++idx) {
+        const int slot = slotsToDraw[idx];
+        const int col = sheetMode ? (idx % cols) : 0;
+        const int row = sheetMode ? (idx / cols) : 0;
+        const int ox = sheetMode ? (kPadding + col * (cellW + kPadding)) : 0;
+        const int oy = sheetMode
+            ? (kPadding + row * (cellH + kPadding) + (labelsCheck->isChecked() ? kLabelHeight : 0))
+            : 0;
+        const QRectF panelRect(ox, oy, panelW, panelH);
+
+        if (labelsCheck->isChecked()) {
+            painter.save();
+            painter.setPen(QPen(QColor(180, 180, 190, 220), 2.0));
+            painter.setBrush(Qt::NoBrush);
+            painter.drawRect(panelRect.adjusted(1.0, 1.0, -1.0, -1.0));
+            if (sheetMode && slot >= 0 && slot < fls::kFH6SectionCount) {
+                QFont font = painter.font();
+                font.setPixelSize(24);
+                font.setBold(true);
+                painter.setFont(font);
+                painter.setPen(darkBgCheck->isChecked() ? QColor(240, 240, 245) : QColor(255, 255, 255));
+                painter.drawText(
+                    QRectF(ox, oy - kLabelHeight, panelW, kLabelHeight - 4),
+                    Qt::AlignLeft | Qt::AlignVCenter,
+                    QStringLiteral("%1 (max %2 shapes)")
+                        .arg(QLatin1String(fls::kFH6LiverySlots[slot].name))
+                        .arg(fls::liverySectionShapeLimit(slot)));
+            }
+            painter.restore();
+        }
+
+        if (carPreview_ == nullptr || slot < 0 || slot >= fls::kLiverySideCount) {
+            continue;
+        }
+        const CarUnwrapOverlay overlay = carPreview_->unwrapOverlay(slot);
+        if (overlay.empty()) {
+            continue;
+        }
+
+        // Map Forza section coords [-1024..1024] x [-512..512] (Y-up) into panelRect (Y-down).
+        QTransform sectionToPanel;
+        sectionToPanel.translate(ox + panelW * 0.5, oy + panelH * 0.5);
+        sectionToPanel.scale(panelW / (2.0 * fls::kLiveryCanvasHalfWidth),
+                             -panelH / (2.0 * fls::kLiveryCanvasHalfHeight));
+
+        painter.save();
+        painter.setClipRect(panelRect);
+        painter.setTransform(sectionToPanel, true);
+
+        if (uvCheck->isChecked()) {
+            painter.setPen(Qt::NoPen);
+            painter.setOpacity(0.45);
+            for (int sideIndex = 0; sideIndex < fls::kLiverySideCount; ++sideIndex) {
+                const CarUnwrapSide &side = overlay.sides[sideIndex];
+                if (side.valid()) {
+                    painter.setBrush(kSideColors[sideIndex]);
+                    painter.drawPath(side.path);
+                }
+            }
+        }
+        if (wireCheck->isChecked()) {
+            QPen wirePen(QColor(255, 255, 255, 210));
+            wirePen.setCosmetic(true);
+            wirePen.setWidthF(1.0);
+            painter.setBrush(Qt::NoBrush);
+            painter.setPen(wirePen);
+            painter.setOpacity(1.0);
+            for (const CarUnwrapSide &side : overlay.sides) {
+                if (!side.valid() || side.wireframe.isEmpty()) {
+                    continue;
+                }
+                painter.save();
+                painter.setClipPath(side.path, Qt::IntersectClip);
+                painter.drawPath(side.wireframe);
+                painter.restore();
+            }
+        }
+        painter.restore();
+    }
+    painter.end();
+
+    if (!out.save(savePath, "PNG")) {
+        QMessageBox::critical(this, QStringLiteral("Export Failed"),
+                              QStringLiteral("Could not save PNG template to %1").arg(savePath));
+        return;
+    }
+    canvasStatusBar_->showMessage(
+        QStringLiteral("Exported flat UV template (%1x%2) to %3")
+            .arg(totalW)
+            .arg(totalH)
+            .arg(QFileInfo(savePath).fileName()),
+        5000);
 }
 
 void MainWindow::preprocessSelectedGuide() {

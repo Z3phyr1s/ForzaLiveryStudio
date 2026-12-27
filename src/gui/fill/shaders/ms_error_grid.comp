@@ -1,0 +1,54 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer TargetBuf  { uint  targetU8[]; };
+layout(std430, set = 0, binding = 1) readonly buffer CurrentBuf { uvec2 currentH4[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer GridBuf   { float gridErr[]; };
+layout(std430, set = 0, binding = 3) readonly buffer WeightBuf  { float pixelWeights[]; };
+
+layout(push_constant) uniform Params {
+    int width;
+    int height;
+    int gridW;
+    int gridH;
+    int hasTransparency;
+    int usePixelWeights;
+};
+
+vec4 unpackHalf4(uvec2 packed) {
+    return vec4(unpackHalf2x16(packed.x), unpackHalf2x16(packed.y));
+}
+
+void main() {
+    int gx = int(gl_GlobalInvocationID.x);
+    int gy = int(gl_GlobalInvocationID.y);
+    if (gx >= gridW || gy >= gridH) {
+        return;
+    }
+
+    int x0 = int((uint(gx) * uint(width)) / uint(gridW));
+    int x1 = max(x0 + 1, int((uint(gx + 1) * uint(width)) / uint(gridW)));
+    int y0 = int((uint(gy) * uint(height)) / uint(gridH));
+    int y1 = max(y0 + 1, int((uint(gy + 1) * uint(height)) / uint(gridH)));
+    x1 = min(x1, width);
+    y1 = min(y1, height);
+
+    float err = 0.0;
+    bool checkAlpha = (hasTransparency != 0);
+    for (int y = y0; y < y1; ++y) {
+        int row = y * width;
+        for (int x = x0; x < x1; ++x) {
+            int p = row + x;
+            vec4 t = unpackUnorm4x8(targetU8[p]);
+            if (checkAlpha && t.a <= 0.004) {
+                continue;
+            }
+            vec4 c = unpackHalf4(currentH4[p]);
+            vec4 d = t - c;
+            float pw = (usePixelWeights != 0) ? pixelWeights[p] : 1.0;
+            err += pw * dot(d, d);
+        }
+    }
+    gridErr[gy * gridW + gx] = err;
+}

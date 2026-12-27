@@ -39,6 +39,10 @@ struct ScanCodeKey {
 
 Qt::Key layoutIndependentKey(const QKeyEvent &event) {
 #ifdef Q_OS_WIN
+    const int eventKey = event.key();
+    if (eventKey >= Qt::Key_Space && eventKey <= Qt::Key_AsciiTilde) {
+        return static_cast<Qt::Key>(eventKey);
+    }
     static constexpr std::array<ScanCodeKey, 47> kKeys = {{
         {0x02, Qt::Key_1}, {0x03, Qt::Key_2}, {0x04, Qt::Key_3},
         {0x05, Qt::Key_4}, {0x06, Qt::Key_5}, {0x07, Qt::Key_6},

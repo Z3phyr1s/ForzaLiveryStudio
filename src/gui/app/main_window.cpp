@@ -3,7 +3,13 @@
 #include "main_window_internal.h"
 #include "title_menu_bar.h"
 
+#include <QAbstractScrollArea>
+#include <QAbstractSpinBox>
+#include <QComboBox>
+#include <QDial>
 #include <QLockFile>
+#include <QSlider>
+#include <QWheelEvent>
 
 namespace gui {
 
@@ -14,6 +20,71 @@ namespace {
 constexpr int kGeneratedFillElapsedIntervalMs = 250;
 constexpr int kScratchSaveIntervalMs = 60 * 1000;
 constexpr int kLayoutSaveDelayMs = 500;
+constexpr char kWheelFocusGuardName[] = "flsWheelFocusGuard";
+
+bool isWheelGuardedInput(QWidget *widget) {
+    return qobject_cast<QAbstractSpinBox *>(widget) != nullptr
+        || qobject_cast<QComboBox *>(widget) != nullptr
+        || qobject_cast<QSlider *>(widget) != nullptr
+        || qobject_cast<QDial *>(widget) != nullptr;
+}
+
+class WheelFocusGuard final : public QObject {
+public:
+    explicit WheelFocusGuard(QApplication &app)
+        : QObject(&app) {
+        setObjectName(QString::fromLatin1(kWheelFocusGuardName));
+        app.installEventFilter(this);
+    }
+
+protected:
+    bool eventFilter(QObject *watched, QEvent *event) override {
+        if (event == nullptr || event->type() != QEvent::Wheel) {
+            return false;
+        }
+        auto *widget = qobject_cast<QWidget *>(watched);
+        if (widget == nullptr || !isWheelGuardedInput(widget)) {
+            return false;
+        }
+        QWidget *focus = QApplication::focusWidget();
+        if (widget->hasFocus() || (focus != nullptr && widget->isAncestorOf(focus))) {
+            return false;
+        }
+
+        QAbstractScrollArea *scrollArea = nullptr;
+        for (QWidget *parent = widget->parentWidget(); parent != nullptr; parent = parent->parentWidget()) {
+            scrollArea = qobject_cast<QAbstractScrollArea *>(parent);
+            if (scrollArea != nullptr) {
+                break;
+            }
+        }
+        if (scrollArea != nullptr && scrollArea->viewport() != nullptr) {
+            auto *wheel = static_cast<QWheelEvent *>(event);
+            QWheelEvent forwarded(
+                QPointF(scrollArea->viewport()->mapFromGlobal(wheel->globalPosition().toPoint())),
+                wheel->globalPosition(),
+                wheel->pixelDelta(),
+                wheel->angleDelta(),
+                wheel->buttons(),
+                wheel->modifiers(),
+                wheel->phase(),
+                wheel->inverted(),
+                wheel->source(),
+                wheel->pointingDevice());
+            QCoreApplication::sendEvent(scrollArea->viewport(), &forwarded);
+        }
+        event->ignore();
+        return true;
+    }
+};
+
+void installWheelFocusGuard(QApplication *app) {
+    if (app != nullptr
+        && app->findChild<QObject *>(QString::fromLatin1(kWheelFocusGuardName),
+                                     Qt::FindDirectChildrenOnly) == nullptr) {
+        new WheelFocusGuard(*app);
+    }
+}
 
 }
 
@@ -22,6 +93,7 @@ MainWindow::MainWindow(QWidget *parent)
 #ifdef Q_OS_WIN
     QCoreApplication::setAttribute(Qt::AA_DontCreateNativeWidgetSiblings);
 #endif
+    installWheelFocusGuard(qApp);
     theme_ = loadUiTheme();
     setWindowTitle(QStringLiteral("Forza Livery Studio"));
     setMenuBar(createTitleMenuBar(*this));

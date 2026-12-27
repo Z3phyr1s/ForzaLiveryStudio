@@ -1,0 +1,231 @@
+#version 450
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer TargetBuf  { uint  targetU8[]; };
+layout(std430, set = 0, binding = 1) readonly buffer CurrentBuf { uvec2 currentH4[]; };
+layout(std430, set = 0, binding = 2) readonly buffer CandBuf    { vec4  candidates[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer ResultBuf { vec4  results[]; };
+layout(set = 0, binding = 4) uniform sampler2DArray shapeAtlas;
+layout(std430, set = 0, binding = 5) readonly buffer WeightBuf  { float pixelWeights[]; };
+
+layout(push_constant) uniform Params {
+    int width;
+    int height;
+    int sampleStep;
+    int candidateCount;
+    int hasTransparency;
+    float spillPenalty;
+    float shapeUvScale;
+    int candOffset;
+    int protectBounds;
+    float maxSpillRatio;
+    int usePixelWeights;
+    float rgbWeightR;
+    float rgbWeightG;
+    float rgbWeightB;
+};
+
+shared float s_sumW2[128];
+shared vec3  s_sumWD[128];
+shared vec3  s_sumBase[128];
+shared float s_sumAlphaSpill[128];
+shared float s_sumInsideW[128];
+shared float s_sumSpillW[128];
+
+vec4 unpackHalf4(uvec2 packed) {
+    return vec4(unpackHalf2x16(packed.x), unpackHalf2x16(packed.y));
+}
+
+void main() {
+    uint localGid = gl_WorkGroupID.x;
+    if (localGid >= uint(candidateCount)) {
+        return;
+    }
+    uint gid = localGid + uint(candOffset);
+    uint tid = gl_LocalInvocationID.x;
+
+    vec4 c0 = candidates[gid * 2u + 0u];
+    vec4 c1 = candidates[gid * 2u + 1u];
+    float cx        = c0.x;
+    float cy        = c0.y;
+    float rx        = max(c0.z, 0.75);
+    float ry        = max(c0.w, 0.75);
+    float thetaDeg  = c1.x;
+    float skew      = c1.y;
+    float candAlpha = clamp(c1.z, 0.02, 1.0);
+    float layerIdx  = c1.w;
+
+    float rad  = thetaDeg * 0.01745329251994329577;
+    float cosT = cos(rad);
+    float sinT = sin(rad);
+
+    // Forward basis mapping normalized shape coords (nx, ny) in [-1, 1]^2 (Y-up)
+    // to image pixel offsets (dx, dy) (Y-down):
+    //   sx = rx * nx + skew * ry * ny,  sy = ry * ny
+    //   ux = sx,  uy = -sy
+    //   dx = cosT * ux - sinT * uy =  cosT * rx * nx + (cosT * skew + sinT) * ry * ny
+    //   dy = sinT * ux + cosT * uy =  sinT * rx * nx + (sinT * skew - cosT) * ry * ny
+    float b0x = cosT * rx;
+    float b0y = sinT * rx;
+    float b1x = (cosT * skew + sinT) * ry;
+    float b1y = (sinT * skew - cosT) * ry;
+
+    float ex = abs(b0x) + abs(b1x) + 1.0;
+    float ey = abs(b0y) + abs(b1y) + 1.0;
+
+    int rawXMin = int(floor(cx - ex));
+    int rawXMax = int(ceil(cx + ex));
+    int rawYMin = int(floor(cy - ey));
+    int rawYMax = int(ceil(cy + ey));
+
+    int xMin;
+    int xMax;
+    int yMin;
+    int yMax;
+    bool checkBounds = (protectBounds != 0);
+    if (checkBounds) {
+        int marginX = width / 2 + 8;
+        int marginY = height / 2 + 8;
+        if (rawXMin < -marginX || rawXMax > width - 1 + marginX
+            || rawYMin < -marginY || rawYMax > height - 1 + marginY) {
+            if (tid == 0u) {
+                results[gid] = vec4(1e30, 0.0, 0.0, 0.0);
+            }
+            return;
+        }
+        xMin = rawXMin;
+        xMax = rawXMax;
+        yMin = rawYMin;
+        yMax = rawYMax;
+    } else {
+        xMin = max(0, rawXMin);
+        xMax = min(width - 1, rawXMax);
+        yMin = max(0, rawYMin);
+        yMax = min(height - 1, rawYMax);
+    }
+
+    float invRx = 1.0 / rx;
+    float invRy = 1.0 / ry;
+    // Inverse mapping (dx, dy) -> (nx, ny):
+    //   ux =  cosT * dx + sinT * dy
+    //   uy = -sinT * dx + cosT * dy
+    //   ny = -uy * invRy
+    //   nx = (ux + skew * uy) * invRx
+    float mNxX = ( cosT - skew * sinT) * invRx;
+    float mNxY = ( sinT + skew * cosT) * invRx;
+    float mNyX =  sinT * invRy;
+    float mNyY = -cosT * invRy;
+
+    int stride = max(sampleStep, 1);
+    int spanW = (xMax - xMin) / stride + 1;
+    int spanH = (yMax - yMin) / stride + 1;
+    int totalSamples = (spanW > 0 && spanH > 0) ? (spanW * spanH) : 0;
+
+    float sumW2 = 0.0;
+    vec3  sumWD = vec3(0.0);
+    vec3  sumBase = vec3(0.0);
+    float sumAlphaSpill = 0.0;
+    float sumInsideW = 0.0;
+    float sumSpillW = 0.0;
+    bool checkAlpha = (hasTransparency != 0);
+
+    for (int i = int(tid); i < totalSamples; i += 128) {
+        int sy = i / spanW;
+        int sx = i - sy * spanW;
+        int x = xMin + sx * stride;
+        int y = yMin + sy * stride;
+
+        float dx = (float(x) + 0.5) - cx;
+        float dy = (float(y) + 0.5) - cy;
+        float nx = mNxX * dx + mNxY * dy;
+        float ny = mNyX * dx + mNyY * dy;
+        if (abs(nx) > 1.0 || abs(ny) > 1.0) {
+            continue;
+        }
+
+        float u = 0.5 + nx * shapeUvScale;
+        float v = 0.5 - ny * shapeUvScale;
+        float shapeA = textureLod(shapeAtlas, vec3(u, v, layerIdx), 0.0).r;
+        if (shapeA <= 0.002) {
+            continue;
+        }
+
+        float w = shapeA * candAlpha;
+        bool inBounds = (x >= 0 && x < width && y >= 0 && y < height);
+        if (!inBounds) {
+            sumSpillW += w;
+            sumAlphaSpill += spillPenalty * (w * w + 0.5 * w);
+            continue;
+        }
+
+        int p = y * width + x;
+        vec4 t = unpackUnorm4x8(targetU8[p]);
+        vec4 c = unpackHalf4(currentH4[p]);
+
+        if (checkAlpha && t.a <= 0.004) {
+            // Penalize painting over transparent target regions (linear + quadratic stops faint ghost halos).
+            sumSpillW += w;
+            sumAlphaSpill += spillPenalty * (w * w + 0.5 * w);
+            continue;
+        }
+        sumInsideW += w;
+
+        float pw = (usePixelWeights != 0) ? pixelWeights[p] : 1.0;
+
+        // Source-over RGB delta for straight color S with effective weight w:
+        //   diff = t.rgb - c.rgb
+        //   delta_rgb = w^2 * S^2 - 2 * S * w * (diff + w * c.rgb) + (w^2 * c.rgb^2 + 2 * w * c.rgb * diff)
+        vec3 diff = t.rgb - c.rgb;
+        vec3 wc = w * c.rgb;
+        sumW2 += pw * w * w;
+        sumWD += pw * w * (diff + wc);
+        sumBase += pw * wc * (wc + 2.0 * diff);
+
+        // Alpha channel update with S_a = 1 (source-over).
+        float wa = w * (1.0 - c.a);
+        float da = t.a - c.a;
+        sumAlphaSpill += pw * wa * (wa - 2.0 * da);
+    }
+
+    s_sumW2[tid] = sumW2;
+    s_sumWD[tid] = sumWD;
+    s_sumBase[tid] = sumBase;
+    s_sumAlphaSpill[tid] = sumAlphaSpill;
+    s_sumInsideW[tid] = sumInsideW;
+    s_sumSpillW[tid] = sumSpillW;
+    barrier();
+
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            s_sumW2[tid]         += s_sumW2[tid + s];
+            s_sumWD[tid]         += s_sumWD[tid + s];
+            s_sumBase[tid]       += s_sumBase[tid + s];
+            s_sumAlphaSpill[tid] += s_sumAlphaSpill[tid + s];
+            s_sumInsideW[tid]    += s_sumInsideW[tid + s];
+            s_sumSpillW[tid]     += s_sumSpillW[tid + s];
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        float w2 = s_sumW2[0];
+        float insideW = s_sumInsideW[0];
+        float spillW = s_sumSpillW[0];
+        if (w2 <= 1e-5 || insideW <= 1e-5) {
+            results[gid] = vec4(1e30, 0.0, 0.0, 0.0);
+            return;
+        }
+        if (checkBounds && maxSpillRatio > 0.0
+            && spillW > maxSpillRatio * (insideW + spillW)) {
+            results[gid] = vec4(1e30, 0.0, 0.0, 0.0);
+            return;
+        }
+        vec3 opt = clamp(s_sumWD[0] / w2, vec3(0.0), vec3(1.0));
+        vec3 deltaRgb = opt * opt * w2 - 2.0 * opt * s_sumWD[0] + s_sumBase[0];
+        vec3 chW = vec3(rgbWeightR, rgbWeightG, rgbWeightB);
+        float totalDelta = (dot(chW, deltaRgb) + s_sumAlphaSpill[0])
+            * float(stride * stride);
+        results[gid] = vec4(totalDelta, opt.r, opt.g, opt.b);
+    }
+}

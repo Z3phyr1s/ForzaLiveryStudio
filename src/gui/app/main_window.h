@@ -104,6 +104,9 @@ private:
 
     void importFileDialog();
     void importGuideLayerDialog();
+    void importGeometrizeDialog();
+    void importGeometrizeJsonDialog();
+    void exportFlatTemplateDialog();
     void preprocessSelectedGuide();
     void createRegions();
     void fillRegions();

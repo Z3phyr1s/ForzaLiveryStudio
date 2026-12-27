@@ -491,10 +491,23 @@ void MainWindow::setupFileMenu() {
                  QStringLiteral("import_car_model"), QStringLiteral("Import Car Model"), &MainWindow::importCarModel);
     addIconEntry(QStringLiteral("ImportGuide.xpm"), QStringLiteral("Import &Guide Layer..."),
                  QStringLiteral("import_guide_layer"), QStringLiteral("Import Guide Layer"), &MainWindow::importGuideLayerDialog);
+    addShortcutEntry(QStringLiteral("Import Image with Geometrize (&GPU)..."),
+                     QStringLiteral("import_geometrize_gpu"),
+                     QStringLiteral("Import Image with Geometrize (GPU)"),
+                     &MainWindow::importGeometrizeDialog);
+    addShortcutEntry(QStringLiteral("Import Geometrize &JSON..."),
+                     QStringLiteral("import_geometrize_json"),
+                     QStringLiteral("Import Geometrize JSON"),
+                     &MainWindow::importGeometrizeJsonDialog);
+    fileMenu->addSeparator();
     addIconEntry(QStringLiteral("MenuExportFlat.xpm"), QStringLiteral("&Export..."),
                  QStringLiteral("export"), QStringLiteral("Export"), &MainWindow::exportDialog);
     addShortcutEntry(QStringLiteral("Export project to SVG..."), QStringLiteral("export_project_svg"),
                      QStringLiteral("Export project to SVG"), &MainWindow::exportProjectSvgDialog);
+    addShortcutEntry(QStringLiteral("Export Flat UV &Template..."),
+                     QStringLiteral("export_flat_uv_template"),
+                     QStringLiteral("Export Flat UV Template"),
+                     &MainWindow::exportFlatTemplateDialog);
     fileMenu->addSeparator();
     addIconEntry(QStringLiteral("MenuExit.xpm"), QStringLiteral("E&xit"),
                  QStringLiteral("exit"), QStringLiteral("Exit"), &QWidget::close);

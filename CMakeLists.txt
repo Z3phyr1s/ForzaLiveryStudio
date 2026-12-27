@@ -44,7 +44,7 @@ if(FLS_ENABLE_VULKAN)
         set(FLS_VULKAN_AVAILABLE ON)
         set(FLS_FILL_SHADER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/gui/fill/shaders")
         set(FLS_FILL_SHADER_BUILD_DIR "${CMAKE_CURRENT_BINARY_DIR}/fill_shaders")
-        foreach(shader lining_score profile_fit cover_score mask_raster containment raster_rank)
+        foreach(shader lining_score profile_fit cover_score mask_raster containment raster_rank ms_eval ms_apply ms_error_grid)
             set(output "${FLS_FILL_SHADER_BUILD_DIR}/${shader}.inc")
             add_custom_command(OUTPUT "${output}"
                 COMMAND "${CMAKE_COMMAND}" -E make_directory "${FLS_FILL_SHADER_BUILD_DIR}"
@@ -363,6 +363,8 @@ qt_add_library(fls_editor_ui STATIC
     src/gui/fill/lining_fill.cpp
     src/gui/fill/lining_fill.h
     src/gui/fill/lining_solver.cpp
+    src/gui/fill/multishape_geometrize.cpp
+    src/gui/fill/multishape_geometrize.h
     src/gui/fill/thin_fit.cpp
     src/gui/fill/thin_fit_spans.cpp
     src/gui/fill/thin_fit_spans.h
@@ -439,6 +441,8 @@ qt_add_library(fls_editor_ui STATIC
     src/gui/widgets/file_picker_style.h
     src/gui/widgets/font_glyphs.cpp
     src/gui/widgets/font_glyphs.h
+    src/gui/widgets/geometrize_import.cpp
+    src/gui/widgets/geometrize_import.h
     src/gui/widgets/header_metadata_widget.cpp
     src/gui/widgets/header_metadata_widget.h
     src/gui/widgets/image_io.cpp
@@ -474,7 +478,10 @@ if(FLS_CUDA_AVAILABLE OR FLS_VULKAN_AVAILABLE)
     target_sources(fls_editor_ui PRIVATE src/gui/fill/compact_fit_gpu_dispatch.cpp)
 endif()
 if(FLS_VULKAN_AVAILABLE)
+    add_dependencies(fls_editor_ui fls_fill_shaders)
     target_compile_definitions(fls_editor_ui PRIVATE FLS_HAS_VULKAN=1)
+    target_include_directories(fls_editor_ui PRIVATE "${FLS_FILL_SHADER_BUILD_DIR}")
+    target_link_libraries(fls_editor_ui PRIVATE Vulkan::Headers)
 endif()
 
 if(FLS_CUDA_AVAILABLE)
